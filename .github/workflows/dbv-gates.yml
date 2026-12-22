@@ -1,0 +1,93 @@
+name: dbv-gates
+
+# Pull request gates. Runs here on pull requests, and other repositories can call it.
+# A caller should include the `edited` type so a body-only edit re-runs the gates.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  dbv-gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: PR gates
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_USER: ${{ github.event.pull_request.user.login }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 -I - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+
+          CLOSING = re.compile(
+              r"(?<![A-Za-z])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(?:[\w.-]+/[\w.-]+)?#\d+", re.I)
+          CONTROL = re.compile(r"^(\.claude/(settings[^/]*\.json|rules/.*|hooks/.*)|CLAUDE\.md|\.githooks/.*|\.github/workflows/.*"
+              r"|scripts/hooks/.*|plugins/[^/]+/(hooks|scripts)/.*)$")
+          UNDO = re.compile(r"^[\s>*_`-]*Undo\s*:\*{0,2}[ \t]*\S", re.I | re.M)
+          LOST = re.compile(r"^[\s>*_`-]*Enforcement lost\s*:\*{0,2}[ \t]*\S", re.I | re.M)
+          SECURITY = re.compile(r"(security|secret|credential|auth|rls|injection|deny|guard|gate|gitleaks)", re.I)
+          TEST = re.compile(
+              r"(^|/)(test[-_][^/]*|[^/]*[-_.]tests?(\.[^/]*)?|[^/]*\.(test|spec)\.[^/]*|tests?|__tests__)(/|$)", re.I)
+          MARKER = re.compile(
+              r"(@pytest\.mark\.(skip|skipif|xfail)|@unittest\.(skip|skipIf|skipUnless|expectedFailure)|pytest\.(skip|xfail)\s*\("
+              r"|self\.skipTest\s*\(|\b(it|test|describe)\.(skip|todo|fails|failing)\b|\b(xit|xtest|xdescribe)\s*\("
+              r"|\bt\.Skip\w*\(|Deno\.test\(\{[^}]*ignore\s*:\s*true)")
+
+          def git(*args):
+              return subprocess.run(["git", "-c", "core.quotePath=false", *args],
+                                    text=True, errors="replace", capture_output=True, check=True).stdout
+
+          event = os.environ.get("GITHUB_EVENT_NAME", "")
+          if event != "pull_request":
+              print("dbv-gates: FAIL unsupported event %r; call this on pull_request only" % event)
+              sys.exit(1)
+
+          if os.environ.get("PR_USER") == "dependabot[bot]":
+              print("dbv-gates: SKIP dependabot PR")
+              sys.exit(0)
+
+          body = os.environ.get("PR_BODY", "")
+          span = os.environ["PR_BASE_SHA"] + "..." + os.environ["PR_HEAD_SHA"]
+          failures = []
+
+          fenced = False
+          for number, line in enumerate(body.splitlines(), 1):
+              if line.lstrip().startswith("```"):
+                  fenced = not fenced
+              elif not fenced and CLOSING.search(line):
+                  failures.append("body line %d uses a closing keyword; write `Refs #<issue>` instead" % number)
+
+          changed = git("diff", "--name-only", "--no-renames", span).splitlines()
+          if any(CONTROL.match(path) for path in changed):
+              if not UNDO.search(body):
+                  failures.append("control files changed: the body needs an `Undo: <step>` line")
+              if not LOST.search(body):
+                  failures.append("control files changed: the body needs an `Enforcement lost: <control or none>` line")
+
+          path = ""
+          for line in git("diff", "-U0", "--no-renames", "--no-ext-diff", span).splitlines():
+              if line.startswith("+++ "):
+                  path = line[4:].strip()
+                  path = path[2:] if path.startswith("b/") else path
+              elif line.startswith("+") and TEST.search(path) and SECURITY.search(path) and MARKER.search(line):
+                  failures.append("%s adds a skip or xfail marker to a security test" % path)
+
+          for failure in failures:
+              print("dbv-gates: FAIL " + failure)
+          if failures:
+              sys.exit(1)
+          print("dbv-gates: PASS")
+          PY
